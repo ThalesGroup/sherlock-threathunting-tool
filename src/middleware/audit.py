@@ -46,6 +46,7 @@ class AuditEventType(StrEnum):
     CTI_REPORT_DELETED = "cti_report_deleted"
     AUTH_LOGIN = "auth_login"
     AUTH_LOGIN_FAILED = "auth_login_failed"
+    AUTH_LOGOUT = "auth_logout"
 
 
 def _utcnow() -> str:

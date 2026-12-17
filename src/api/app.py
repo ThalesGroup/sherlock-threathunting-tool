@@ -96,14 +96,17 @@ def create_app(
             secrets=secrets,
         )
 
-    sessions = SessionManager(signing_key or pysecrets.token_urlsafe(48))
-    accounts = AccountRepository(database) if database is not None else None
+    session_key = signing_key or pysecrets.token_urlsafe(48)
+    sessions = SessionManager(session_key)
+    accounts = (
+        AccountRepository(database, fingerprint_key=session_key) if database is not None else None
+    )
 
     if token_validator is None:
         fallback = (
             DevTokenValidator(resolved.environment) if resolved.environment == "dev" else None
         )
-        token_validator = SessionTokenValidator(sessions, fallback=fallback)
+        token_validator = SessionTokenValidator(sessions, accounts=accounts, fallback=fallback)
 
     app.state.settings = resolved
     app.state.database = database

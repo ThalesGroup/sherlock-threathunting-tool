@@ -10,6 +10,7 @@ be enabled by mistake in production.
 
 from __future__ import annotations
 
+import hmac
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Any
@@ -27,6 +28,11 @@ class Principal:
     subject: str
     name: str
     roles: frozenset[str]
+    # Credential fingerprint (password hash) at session issuance time.
+    # Used to invalidate sessions after password change.
+    credential: str | None = None
+    # Session identifier (jti), populated when principal comes from a read token.
+    session_id: str | None = None
 
     @property
     def is_analyst(self) -> bool:
@@ -74,19 +80,44 @@ class SessionTokenValidator(TokenValidator):
     for tests and tooling calls; the browser itself goes through the session.
     """
 
-    def __init__(self, sessions: Any, *, fallback: TokenValidator | None = None) -> None:
+    def __init__(
+        self,
+        sessions: Any,
+        *,
+        accounts: Any | None = None,
+        fallback: TokenValidator | None = None,
+    ) -> None:
         self._sessions = sessions
+        self._accounts = accounts
         self._fallback = fallback
 
     async def validate(self, request: Request) -> Principal:
         token = request.cookies.get("shl_session")
         if token:
-            principal = self._sessions.read(token)
+            principal = await self._current_session(token)
             if principal is not None:
                 return principal
         if self._fallback is not None:
             return await self._fallback.validate(request)
         raise _unauthenticated()
+
+    async def _current_session(self, token: str) -> Principal | None:
+        """A signed token is not enough: the account must still exist, and the credential
+        in the session must match the current password. Roles come from the database,
+        never from those frozen in the token. Without an account store, no session is
+        accepted (fail-closed)."""
+
+        if self._accounts is None:
+            return None
+        signed = self._sessions.read(token)
+        if signed is None or signed.credential is None or signed.session_id is None:
+            return None
+        current = await self._accounts.current_session(signed.name, signed.session_id)
+        if current is None or current.credential is None:
+            return None
+        if not hmac.compare_digest(current.credential, signed.credential):
+            return None
+        return current
 
 
 class EntraTokenValidator(TokenValidator):

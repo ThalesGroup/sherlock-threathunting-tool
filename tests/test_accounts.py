@@ -1,6 +1,10 @@
 """Local accounts: hashing, signed sessions. Access is granted, not requested."""
 
+import hashlib
+from datetime import UTC, datetime, timedelta
+
 import pytest
+from sqlalchemy import select
 
 from api.accounts import (
     AccountRepository,
@@ -9,6 +13,7 @@ from api.accounts import (
     verify_password,
 )
 from api.auth import Principal
+from storage.models import RevokedSessionRow, UserRow
 from storage.repository import Database
 
 
@@ -29,7 +34,8 @@ class TestPasswordHashing:
 class TestSessionManager:
     def _principal(self):
         return Principal(
-            subject="j.doe", name="j.doe", roles=frozenset({"analyst", "admin"})
+            subject="j.doe", name="j.doe", roles=frozenset({"analyst", "admin"}),
+            credential="test-credential-fingerprint"
         )
 
     def test_issue_and_read(self):
@@ -60,8 +66,56 @@ class TestAccountRepository:
     async def accounts(self, tmp_path):
         database = Database(f"sqlite+aiosqlite:///{tmp_path}/users.db")
         await database.create_all()
-        yield AccountRepository(database)
+        yield AccountRepository(database, fingerprint_key="test-fingerprint-key")
         await database.dispose()
+
+    async def test_credential_fingerprint_is_keyed(self, tmp_path):
+        database = Database(f"sqlite+aiosqlite:///{tmp_path}/fp.db")
+        await database.create_all()
+        first = AccountRepository(database, fingerprint_key="key-1")
+        second = AccountRepository(database, fingerprint_key="key-2")
+        await first.create(
+            username="f", password="a long passphrase", roles=["reader"], created_by="s"
+        )
+        principal = await first.authenticate("f", "a long passphrase")
+        assert principal is not None and principal.credential
+        async with database.session() as session:
+            stored = (await session.get(UserRow, "f")).password_hash
+        # Not a simple public hash of the stored hash: the server key is part of the calculation.
+        assert principal.credential != hashlib.sha256(stored.encode()).hexdigest()
+        assert second._credential(stored) != principal.credential
+        await database.dispose()
+
+    async def test_revoked_session_is_refused_and_others_stay_valid(self, accounts):
+        await accounts.create(
+            username="s.user", password="a long passphrase", roles=["analyst"], created_by="s"
+        )
+        later = datetime.now(UTC) + timedelta(hours=1)
+        assert await accounts.current_session("s.user", "sess-a") is not None
+        await accounts.revoke_session(session_id="sess-a", username="s.user", expires_at=later)
+        # Idempotent.
+        await accounts.revoke_session(session_id="sess-a", username="s.user", expires_at=later)
+        assert await accounts.current_session("s.user", "sess-a") is None
+        assert await accounts.current_session("s.user", "sess-b") is not None
+
+    async def test_expired_revocations_are_pruned(self, accounts):
+        await accounts.create(
+            username="p.user", password="a long passphrase", roles=["reader"], created_by="s"
+        )
+        past = datetime.now(UTC) - timedelta(minutes=1)
+        await accounts.revoke_session(session_id="old-one", username="p.user", expires_at=past)
+        await accounts.revoke_session(
+            session_id="recent",
+            username="p.user",
+            expires_at=datetime.now(UTC) + timedelta(hours=1),
+        )
+        database = accounts._database
+        async with database.session() as session:
+            ids = {
+                row.session_id
+                for row in (await session.execute(select(RevokedSessionRow))).scalars()
+            }
+        assert ids == {"recent"}
 
     async def test_create_and_authenticate(self, accounts):
         await accounts.create(
