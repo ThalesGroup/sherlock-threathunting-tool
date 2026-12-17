@@ -2,6 +2,7 @@ import json
 
 import httpx
 import pytest
+from sqlalchemy import func, select
 
 from api.app import create_app
 from api.runtime import HuntRuntime, SiemClients
@@ -10,6 +11,7 @@ from middleware.config import Settings
 from middleware.errors import ErrorCode, ToolError
 from orchestrator.gateway import Completion, ToolCall, Usage
 from reporting.models import HuntStatus
+from storage.models import RevokedSessionRow, UserRow
 from storage.repository import Database, HuntRepository, SqlAuditSink
 
 ANALYST = {"X-Dev-User": "j.doe", "X-Dev-Roles": "analyst"}
@@ -1517,6 +1519,138 @@ class TestOwnPassword:
 
         audit = (await client.get("/api/hunts/platform/audit", headers=ADMIN)).json()
         assert any(entry["type"] == "account_password_changed" for entry in audit)
+
+
+class TestSessionRevocation:
+    """A signed session remains tied to the account in the database: deletion, password
+    change and role change must take effect without waiting for expiration."""
+
+    async def _account_session(self, client, username, roles, password):
+        created = await client.post(
+            "/api/config/accounts",
+            headers=ADMIN,
+            json={"username": username, "password": password, "roles": roles},
+        )
+        assert created.status_code == 201, created.text
+        login = await client.post(
+            "/api/auth/login", json={"username": username, "password": password}
+        )
+        assert login.status_code == 200, login.text
+        return login.cookies
+
+    async def test_deleted_account_session_is_rejected(self, config_context):
+        client, _, _ = config_context
+        cookie = await self._account_session(
+            client, "d.admin", ["admin"], "Password-Admin-Del-1"
+        )
+        await self._account_session(client, "a.second", ["admin"], "Password-Admin-Two-1")
+        assert (await client.get("/api/auth/me", cookies=cookie)).status_code == 200
+
+        deleted = await client.delete("/api/config/accounts/d.admin", headers=ADMIN)
+        assert deleted.status_code == 204, deleted.text
+
+        assert (await client.get("/api/auth/me", cookies=cookie)).status_code == 401
+        assert (await client.get("/api/config/accounts", cookies=cookie)).status_code == 401
+
+    async def test_role_change_applies_without_reissuing_session(self, config_context):
+        client, _, _ = config_context
+        cookie = await self._account_session(
+            client, "p.promoted", ["admin"], "Password-Promoted-Admin-1"
+        )
+        assert (await client.get("/api/config/accounts", cookies=cookie)).status_code == 200
+
+        database = client._transport.app.state.database
+        async with database.session() as db:
+            row = await db.get(UserRow, "p.promoted")
+            row.roles = "analyst"
+            await db.commit()
+
+        assert (await client.get("/api/config/accounts", cookies=cookie)).status_code == 403
+        assert (await client.get("/api/auth/me", cookies=cookie)).json()["roles"] == ["analyst"]
+
+    async def test_password_change_revokes_previous_sessions(self, config_context):
+        client, _, _ = config_context
+        old_cookie = await self._account_session(
+            client, "m.mobile", ["analyst"], "Password-Initial-Rev-1"
+        )
+        other_device = await client.post(
+            "/api/auth/login",
+            json={"username": "m.mobile", "password": "Password-Initial-Rev-1"},
+        )
+        changed = await client.post(
+            "/api/auth/password",
+            cookies=old_cookie,
+            json={
+                "current_password": "Password-Initial-Rev-1",
+                "new_password": "Password-New-Rev-1",
+            },
+        )
+        assert changed.status_code == 204, changed.text
+
+        # The session that changed the password is renewed by the response.
+        renewed = changed.cookies
+        assert (await client.get("/api/auth/me", cookies=renewed)).status_code == 200
+        # Other sessions of the same account no longer work.
+        assert (await client.get("/api/auth/me", cookies=old_cookie)).status_code == 401
+        assert (await client.get("/api/auth/me", cookies=other_device.cookies)).status_code == 401
+
+    async def test_logout_revokes_a_copied_token(self, config_context):
+        client, _, _ = config_context
+        copied = await self._account_session(
+            client, "l.copy", ["analyst"], "Password-Copy-Logout-1"
+        )
+        other_device = await client.post(
+            "/api/auth/login",
+            json={"username": "l.copy", "password": "Password-Copy-Logout-1"},
+        )
+        assert (await client.get("/api/auth/me", cookies=copied)).status_code == 200
+
+        # The copied token is signed and not expired: without revocation it would stay valid.
+        out = await client.post("/api/auth/logout", cookies=copied)
+        assert out.status_code == 204, out.text
+        assert (await client.get("/api/auth/me", cookies=copied)).status_code == 401
+        # Other devices of this account are not affected.
+        assert (await client.get("/api/auth/me", cookies=other_device.cookies)).status_code == 200
+
+        audit = (await client.get("/api/hunts/platform/audit", headers=ADMIN)).json()
+        assert any(entry["type"] == "auth_logout" for entry in audit)
+
+    async def test_logout_without_valid_cookie_revokes_nothing(self, config_context):
+        client, _, _ = config_context
+        database = client._transport.app.state.database
+
+        async def revocations():
+            async with database.session() as db:
+                return (
+                    await db.execute(select(func.count()).select_from(RevokedSessionRow))
+                ).scalar_one()
+
+        before = await revocations()
+        assert (await client.post("/api/auth/logout")).status_code == 204
+        assert (
+            await client.post("/api/auth/logout", cookies={"shl_session": "whatever"})
+        ).status_code == 204
+        assert await revocations() == before
+
+    async def test_session_rejected_without_database(self, tmp_path):
+        from api.accounts import SessionManager
+        from api.auth import Principal, SessionTokenValidator
+
+        sessions = SessionManager("test-key-without-db")
+        token = sessions.issue(
+            Principal(subject="x", name="x", roles=frozenset({"admin"}), credential="abc")
+        )
+        validator = SessionTokenValidator(sessions, accounts=None)
+
+        class _Req:
+            cookies = {"shl_session": token}
+            headers: dict = {}
+
+        from fastapi import HTTPException
+
+        with pytest.raises(HTTPException) as excinfo:
+            await validator.validate(_Req())
+        assert excinfo.value.status_code == 401
 
 
 class TestIocFileImport:

@@ -124,6 +124,19 @@ def _accounts(request: Request) -> Any:
     return accounts
 
 
+def _set_session_cookie(request: Request, response: Response, principal: Principal) -> None:
+    sessions = _sessions(request)
+    response.set_cookie(
+        SESSION_COOKIE,
+        sessions.issue(principal),
+        httponly=True,
+        secure=_runtime(request).settings.environment != "dev",
+        samesite="lax",
+        max_age=sessions.max_age_seconds,
+        path="/",
+    )
+
+
 def _sessions(request: Request) -> Any:
     sessions = getattr(request.app.state, "sessions", None)
     if sessions is None:
@@ -143,7 +156,6 @@ async def login(
     """Login via local account. Failure is slowed and logged, success too."""
 
     accounts = _accounts(request)
-    sessions = _sessions(request)
     username = payload.username.strip()
 
     principal = await accounts.authenticate(username, payload.password)
@@ -157,15 +169,7 @@ async def login(
             detail="Invalid credentials.",
         )
 
-    response.set_cookie(
-        SESSION_COOKIE,
-        sessions.issue(principal),
-        httponly=True,
-        secure=_runtime(request).settings.environment != "dev",
-        samesite="lax",
-        max_age=sessions.max_age_seconds,
-        path="/",
-    )
+    _set_session_cookie(request, response, principal)
     await _runtime(request).record_platform_event(
         AuditEventType.AUTH_LOGIN, actor=principal.name, detail={}
     )
@@ -175,12 +179,14 @@ async def login(
 @router.post("/auth/password", status_code=status.HTTP_204_NO_CONTENT)
 async def change_own_password(
     request: Request,
+    response: Response,
     payload: ChangePasswordRequest,
     principal: Principal = Depends(current_principal),
 ) -> None:
     """Every user can change their own password, whatever their role.
     The current password is required (a stolen session is not enough), and the change
-    is logged - never the value."""
+    is logged - never the value. Previous sessions are revoked (their credential no
+    longer matches); the current session is renewed."""
 
     accounts = _accounts(request)
     if await accounts.authenticate(principal.name, payload.current_password) is None:
@@ -199,6 +205,9 @@ async def change_own_password(
             detail="The new password must differ from the current one.",
         )
     await accounts.set_password(principal.name, payload.new_password)
+    renewed = await accounts.current_principal(principal.name)
+    if renewed is not None:
+        _set_session_cookie(request, response, renewed)
     await _runtime(request).record_platform_event(
         AuditEventType.ACCOUNT_PASSWORD_CHANGED,
         actor=principal.name,
@@ -207,8 +216,31 @@ async def change_own_password(
 
 
 @router.post("/auth/logout", status_code=status.HTTP_204_NO_CONTENT)
-async def logout(response: Response) -> None:
-    response.delete_cookie(SESSION_COOKIE, path="/")
+async def logout(request: Request, response: Response) -> None:
+    """Close the session server-side: the token, even if copied elsewhere, ceases to be
+    accepted. Without a valid cookie there is nothing to revoke; the response is the same."""
+
+    token = request.cookies.get(SESSION_COOKIE)
+    accounts = getattr(request.app.state, "accounts", None)
+    if token and accounts is not None:
+        sessions = _sessions(request)
+        signed = sessions.read(token)
+        if signed is not None and signed.session_id is not None:
+            await accounts.revoke_session(
+                session_id=signed.session_id,
+                username=signed.name,
+                expires_at=sessions.session_upper_bound,
+            )
+            await _runtime(request).record_platform_event(
+                AuditEventType.AUTH_LOGOUT, actor=signed.name, detail={}
+            )
+    response.delete_cookie(
+        SESSION_COOKIE,
+        path="/",
+        httponly=True,
+        secure=_runtime(request).settings.environment != "dev",
+        samesite="lax",
+    )
 
 
 @router.get("/auth/me", response_model=SessionView)

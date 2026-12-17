@@ -180,3 +180,16 @@ class UserRow(Base):
     roles: Mapped[str] = mapped_column(String(200))
     created_by: Mapped[str] = mapped_column(String(200))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+
+
+class RevokedSessionRow(Base):
+    """Session closed before its expiration. A signed token remains cryptographically
+    verifiable: this table is what makes it unusable. A row has no use past `expires_at`
+    (the token is then expired anyway)."""
+
+    __tablename__ = "revoked_sessions"
+
+    session_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    username: Mapped[str] = mapped_column(String(200))
+    revoked_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)

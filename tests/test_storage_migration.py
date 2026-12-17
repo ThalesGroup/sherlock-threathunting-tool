@@ -54,6 +54,23 @@ async def test_missing_query_columns_are_added_on_startup(tmp_path):
     assert cols == "[]"
 
 
+async def test_revocation_table_is_created_on_existing_database(tmp_path):
+    """An existing database receives the revoked_sessions table at startup."""
+    path = tmp_path / "in-service.db"
+    legacy = sqlite3.connect(path)
+    legacy.execute("CREATE TABLE users (username VARCHAR(200) PRIMARY KEY)")
+    legacy.commit()
+    legacy.close()
+
+    database = Database(f"sqlite+aiosqlite:///{path}")
+    await database.create_all()
+    await database.dispose()
+
+    upgraded = sqlite3.connect(path)
+    columns = {row[1] for row in upgraded.execute("PRAGMA table_info(revoked_sessions)")}
+    assert {"session_id", "username", "revoked_at", "expires_at"} <= columns
+
+
 class TestSecretProviderInProduction:
     def test_prod_without_vault_builds_without_env_fallback(self, tmp_path):
         from middleware.config import Settings
